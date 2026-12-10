@@ -1,29 +1,29 @@
-import { createClient } from '@supabase/supabase-js'
+// Googleドライブの写真フォルダ最新12枚を public/works-photos/ へ取り込み、
+// Firestore の source=google-photos の works を差し替える。
+// 認証: Drive は既存の Google OAuth シークレット、Firestore は
+// サービスアカウント鍵（FIREBASE_SERVICE_ACCOUNT にJSON文字列）。
+import { createSign } from 'node:crypto'
+import { mkdir, readdir, rm, writeFile } from 'node:fs/promises'
+import path from 'node:path'
 
-const SUPABASE_URL = process.env.VITE_SUPABASE_URL
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET
 const GOOGLE_REFRESH_TOKEN = process.env.GOOGLE_REFRESH_TOKEN
-const BUCKET = process.env.VITE_SUPABASE_BUCKET || 'portfolio-assets'
+const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT
 const DRIVE_FOLDER_ID = '1o7uFoVAIPvGgU9Bq7bLLmn_rBbiy249-'
 const SYNC_COUNT = 12
+const PHOTOS_DIR = path.join(process.cwd(), 'public', 'works-photos')
+const SITE_BASE = 'https://flashingwind.github.io/works-photos'
 
-console.log('Environment check:')
-console.log('VITE_SUPABASE_URL:', SUPABASE_URL ? '✓' : '✗')
-console.log('SUPABASE_SERVICE_KEY:', SUPABASE_KEY ? '✓' : '✗')
-console.log('GOOGLE_CLIENT_ID:', GOOGLE_CLIENT_ID ? '✓' : '✗')
-console.log('GOOGLE_CLIENT_SECRET:', GOOGLE_CLIENT_SECRET ? '✓' : '✗')
-console.log('GOOGLE_REFRESH_TOKEN:', GOOGLE_REFRESH_TOKEN ? '✓' : '✗')
-
-if (!SUPABASE_URL || !SUPABASE_KEY) {
-  console.error('Missing Supabase credentials')
-  process.exit(1)
+for (const [name, value] of Object.entries({
+  GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN, FIREBASE_SERVICE_ACCOUNT,
+})) {
+  if (!value) { console.error(`Missing ${name}`); process.exit(1) }
 }
+const serviceAccount = JSON.parse(FIREBASE_SERVICE_ACCOUNT)
+const projectId = serviceAccount.project_id
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_KEY)
-
-async function getAccessToken() {
+async function getDriveToken() {
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -35,7 +35,33 @@ async function getAccessToken() {
     }),
   })
   const data = await res.json()
-  if (!data.access_token) throw new Error(`Token error: ${JSON.stringify(data)}`)
+  if (!data.access_token) throw new Error(`Drive token error: ${JSON.stringify(data)}`)
+  return data.access_token
+}
+
+async function getFirestoreToken() {
+  const now = Math.floor(Date.now() / 1000)
+  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url')
+  const claims = Buffer.from(JSON.stringify({
+    iss: serviceAccount.client_email,
+    scope: 'https://www.googleapis.com/auth/datastore',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: now,
+    exp: now + 3600,
+  })).toString('base64url')
+  const signer = createSign('RSA-SHA256')
+  signer.update(`${header}.${claims}`)
+  const jwt = `${header}.${claims}.${signer.sign(serviceAccount.private_key, 'base64url')}`
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion: jwt,
+    }),
+  })
+  const data = await res.json()
+  if (!data.access_token) throw new Error(`Firestore token error: ${JSON.stringify(data)}`)
   return data.access_token
 }
 
@@ -69,80 +95,90 @@ function parseExif(meta) {
   return lines.join('\n')
 }
 
-async function uploadToSupabase(accessToken, file) {
-  const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`,
-    { headers: { Authorization: `Bearer ${accessToken}` } }
-  )
-  if (!res.ok) throw new Error(`Drive download failed: ${res.status}`)
-  const buffer = await res.arrayBuffer()
+const firestoreBase = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents`
 
-  const ext = file.mimeType === 'image/png' ? 'png' : 'jpg'
-  const path = `google-photos/${file.id}.${ext}`
+async function firestore(token, method, urlPath, body) {
+  const res = await fetch(`${firestoreBase}${urlPath}`, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  if (!res.ok) throw new Error(`Firestore ${method} ${urlPath}: ${res.status} ${await res.text()}`)
+  return res.status === 204 ? null : res.json()
+}
 
-  const { error } = await supabase.storage
-    .from(BUCKET)
-    .upload(path, buffer, { contentType: file.mimeType, upsert: true })
-  if (error) throw error
-
-  const { data } = supabase.storage.from(BUCKET).getPublicUrl(path)
-  return data.publicUrl
+function fieldValue(v) {
+  if (v === null || v === undefined) return { nullValue: null }
+  if (typeof v === 'boolean') return { booleanValue: v }
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(fieldValue) } }
+  return { stringValue: String(v) }
 }
 
 async function main() {
   console.log('Google Drive から写真を取得中...')
-  const accessToken = await getAccessToken()
-  const files = await fetchDrivePhotos(accessToken)
+  const driveToken = await getDriveToken()
+  const files = await fetchDrivePhotos(driveToken)
   console.log(`${files.length} 枚取得`)
+  if (files.length === 0) { console.log('新しい写真なし'); return }
 
-  if (files.length === 0) {
-    console.log('新しい写真なし')
-    return
-  }
-
-  // 既存レコードのpublished状態を取得
-  const { data: existing } = await supabase
-    .from('works')
-    .select('title, published')
-    .eq('source', 'google-photos')
-
-  const publishedMap = {}
-  for (const w of (existing || [])) {
-    publishedMap[w.title] = w.published
-  }
-
-  // 既存の google-photos 由来の works を削除
-  const { error: delError } = await supabase
-    .from('works')
-    .delete()
-    .eq('source', 'google-photos')
-  if (delError) throw delError
-
+  await mkdir(PHOTOS_DIR, { recursive: true })
+  const keep = new Set()
+  const photos = []
   for (const file of files) {
-    console.log(`処理中: ${file.name}`)
-    const thumbnailUrl = await uploadToSupabase(accessToken, file)
-    const description = parseExif(file.imageMediaMetadata)
-    const publishedAt = file.createdTime
-      ? new Date(file.createdTime).toISOString().slice(0, 10)
-      : new Date().toISOString().slice(0, 10)
-    const title = ''
-    const wasPublished = publishedMap[title] ?? false
+    const ext = file.mimeType === 'image/png' ? 'png' : 'jpg'
+    const name = `${file.id}.${ext}`
+    keep.add(name)
+    const res = await fetch(`https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`, {
+      headers: { Authorization: `Bearer ${driveToken}` },
+    })
+    if (!res.ok) throw new Error(`Drive download failed: ${res.status}`)
+    await writeFile(path.join(PHOTOS_DIR, name), Buffer.from(await res.arrayBuffer()))
+    photos.push({
+      file,
+      url: `${SITE_BASE}/${name}`,
+      description: parseExif(file.imageMediaMetadata),
+      publishedAt: file.createdTime
+        ? new Date(file.createdTime).toISOString().slice(0, 10)
+        : new Date().toISOString().slice(0, 10),
+    })
+    console.log(`取得: ${file.name}`)
+  }
+  for (const existing of await readdir(PHOTOS_DIR)) {
+    if (!keep.has(existing)) await rm(path.join(PHOTOS_DIR, existing))
+  }
 
-    const { error } = await supabase.from('works').insert({
-      title,
-      description,
-      thumbnail_url: thumbnailUrl,
-      original_url: thumbnailUrl,
+  const fsToken = await getFirestoreToken()
+  const list = await firestore(fsToken, 'GET', '/works?pageSize=200')
+  const existingPhotos = (list.documents || []).filter(
+    d => d.fields?.source?.stringValue === 'google-photos'
+  )
+  const publishedByName = {}
+  for (const d of existingPhotos) {
+    const url = d.fields?.thumbnail_url?.stringValue || ''
+    publishedByName[path.basename(url)] = d.fields?.published?.booleanValue ?? true
+  }
+  for (const d of existingPhotos) {
+    await firestore(fsToken, 'DELETE', `/${d.name.split('/documents/')[1]}`)
+  }
+  for (const photo of photos) {
+    const name = path.basename(photo.url)
+    const fields = {
+      title: '',
+      description: photo.description,
+      thumbnail_url: photo.url,
+      original_url: photo.url,
+      tweet_url: null,
       tags: ['Photography'],
       urls: [],
-      published_at: publishedAt,
+      published_at: photo.publishedAt,
       source: 'google-photos',
-      published: wasPublished,
+      published: publishedByName[name] ?? true,
+    }
+    await firestore(fsToken, 'POST', '/works', {
+      fields: Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, fieldValue(v)])),
     })
-    if (error) throw error
-    console.log(`登録完了: ${file.name}`)
+    console.log(`登録完了: ${photo.file.name}`)
   }
-
   console.log('同期完了')
 }
 
