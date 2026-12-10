@@ -1,50 +1,28 @@
 // Googleドライブの写真フォルダ最新12枚を public/works-photos/ へ取り込み、
 // Firestore の source=google-photos の works を差し替える。
-// 認証: Drive は既存の Google OAuth シークレット、Firestore は
-// サービスアカウント鍵（FIREBASE_SERVICE_ACCOUNT にJSON文字列）。
+// 認証: Drive・Firestore ともサービスアカウント鍵
+// （FIREBASE_SERVICE_ACCOUNT にJSON文字列）。Driveフォルダは
+// サービスアカウントのメールアドレスへ閲覧共有しておく。
 import { createSign } from 'node:crypto'
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID
-const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET
-const GOOGLE_REFRESH_TOKEN = process.env.GOOGLE_REFRESH_TOKEN
 const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT
 const DRIVE_FOLDER_ID = '1o7uFoVAIPvGgU9Bq7bLLmn_rBbiy249-'
 const SYNC_COUNT = 12
 const PHOTOS_DIR = path.join(process.cwd(), 'public', 'works-photos')
 const SITE_BASE = 'https://flashingwind.github.io/works-photos'
 
-for (const [name, value] of Object.entries({
-  GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN, FIREBASE_SERVICE_ACCOUNT,
-})) {
-  if (!value) { console.error(`Missing ${name}`); process.exit(1) }
-}
+if (!FIREBASE_SERVICE_ACCOUNT) { console.error('Missing FIREBASE_SERVICE_ACCOUNT'); process.exit(1) }
 const serviceAccount = JSON.parse(FIREBASE_SERVICE_ACCOUNT)
 const projectId = serviceAccount.project_id
 
-async function getDriveToken() {
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: GOOGLE_CLIENT_ID,
-      client_secret: GOOGLE_CLIENT_SECRET,
-      refresh_token: GOOGLE_REFRESH_TOKEN,
-      grant_type: 'refresh_token',
-    }),
-  })
-  const data = await res.json()
-  if (!data.access_token) throw new Error(`Drive token error: ${JSON.stringify(data)}`)
-  return data.access_token
-}
-
-async function getFirestoreToken() {
+async function getServiceAccountToken(scope) {
   const now = Math.floor(Date.now() / 1000)
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url')
   const claims = Buffer.from(JSON.stringify({
     iss: serviceAccount.client_email,
-    scope: 'https://www.googleapis.com/auth/datastore',
+    scope,
     aud: 'https://oauth2.googleapis.com/token',
     iat: now,
     exp: now + 3600,
@@ -61,7 +39,7 @@ async function getFirestoreToken() {
     }),
   })
   const data = await res.json()
-  if (!data.access_token) throw new Error(`Firestore token error: ${JSON.stringify(data)}`)
+  if (!data.access_token) throw new Error(`Service account token error: ${JSON.stringify(data)}`)
   return data.access_token
 }
 
@@ -116,7 +94,7 @@ function fieldValue(v) {
 
 async function main() {
   console.log('Google Drive から写真を取得中...')
-  const driveToken = await getDriveToken()
+  const driveToken = await getServiceAccountToken('https://www.googleapis.com/auth/drive.readonly')
   const files = await fetchDrivePhotos(driveToken)
   console.log(`${files.length} 枚取得`)
   if (files.length === 0) { console.log('新しい写真なし'); return }
@@ -147,7 +125,7 @@ async function main() {
     if (!keep.has(existing)) await rm(path.join(PHOTOS_DIR, existing))
   }
 
-  const fsToken = await getFirestoreToken()
+  const fsToken = await getServiceAccountToken('https://www.googleapis.com/auth/datastore')
   const list = await firestore(fsToken, 'GET', '/works?pageSize=200')
   const existingPhotos = (list.documents || []).filter(
     d => d.fields?.source?.stringValue === 'google-photos'
